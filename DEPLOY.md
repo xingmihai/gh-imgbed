@@ -207,11 +207,18 @@ node scripts/test_core.mjs
 
 ---
 
-## 六、绑定自定义域名（可选）
+## 六、绑定自定义域名（建议 EdgeOne 必做）
 
 - **Cloudflare Pages** → Custom domains → Set up a domain，填入域名（如 `img.example.com`）。
   若 DNS 已托管在 Cloudflare，CNAME 与证书自动配置；否则到 DNS 商处手动加 CNAME 指向 `项目名.pages.dev`。
 - **EdgeOne Pages** → 项目 → 域名管理 → 添加域名，按提示加 CNAME，证书自动签发。
+
+> ⚠️ **EdgeOne 的默认域名是预览链接，会过期。**
+> 形如 `项目名.edgeone.dev` 的地址带签名（`eo_token`/`eo_time`），过期后整站返回
+> `401 UNAUTHORIZED`，响应头带 `X-EOP-MSG: eo_time missing`，页面提示
+> 「Site Owner: Click "Preview" in the console for a new link」。
+> 现象很容易误判成代码坏了 —— 此时**连首页和静态资源一起 401**，而 Cloudflare 侧同一份代码正常。
+> 长期使用就在域名管理里绑自己的域名（或控制台重新取一条带签名的预览链接，但会再次过期）。
 
 链接由服务端按请求域名自动拼接，**绑完无需改任何代码**，重新部署一次即可：
 
