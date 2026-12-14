@@ -115,8 +115,19 @@ for (const name of ['x.html', 'x.svg', 'x.js']) {
 }
 
 // 上游谎称 text/html，也必须被强制改写成 image/png
+let putKey = null;
+globalThis.caches = { default: { match: async () => undefined, put: async (k) => { putKey = k.url; }, delete: async () => {} } };
 globalThis.fetch = async () =>
-  new Response('IMG', { status: 200, headers: { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Content-Length': '3' } });
+  new Response('IMG', {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html',
+      'Content-Encoding': 'gzip',
+      'Content-Length': '3',
+      'Via': '1.1 varnish',
+      'Expires': 'Thu, 01 Jan 1970 00:00:00 GMT'
+    }
+  });
 r = await handleImageRequest(
   { request: new Request('https://img.test/v2/a.png'), env: { GITHUB_OWNER: 'o', GITHUB_REPO: 'r' }, waitUntil: () => {} },
   { default: 'a.png' }
@@ -124,7 +135,34 @@ r = await handleImageRequest(
 check('Content-Type 被强制为 image/png', r.headers.get('content-type') === 'image/png', r.headers.get('content-type'));
 check('带 nosniff', r.headers.get('x-content-type-options') === 'nosniff');
 check('带 sandbox CSP', (r.headers.get('content-security-policy') || '').includes('sandbox'));
-check('清掉上游 Content-Encoding/Length', !r.headers.get('content-encoding') && !r.headers.get('content-length'));
+check('不带上游 Content-Encoding', !r.headers.get('content-encoding'));
+check('长度按实际字节数回写', r.headers.get('content-length') === '3', r.headers.get('content-length'));
+check('上游噪音头不透传', !r.headers.get('via') && !r.headers.get('expires'));
+check('缓存键带版本号', (putKey || '').includes('__cv=2'), putKey);
+
+// 缓存命中：条目里记了长度就沿用它
+globalThis.caches = {
+  default: {
+    match: async () => new Response('OLD', { status: 200, headers: { 'Content-Type': 'text/html', 'Content-Length': '3' } }),
+    put: async () => {},
+    delete: async () => {}
+  }
+};
+r = await handleImageRequest(
+  { request: new Request('https://img.test/v2/old.png'), env: {}, waitUntil: () => {} },
+  { default: 'old.png' }
+);
+check('缓存命中沿用已记长度', r.headers.get('content-length') === '3', r.headers.get('content-length'));
+
+// 缓存命中但没有长度（老条目）：重新称重，避免退化成 chunked
+globalThis.caches = {
+  default: { match: async () => new Response('OLD', { status: 200, headers: { 'Content-Type': 'text/html' } }), put: async () => {}, delete: async () => {} }
+};
+r = await handleImageRequest(
+  { request: new Request('https://img.test/v2/old2.png'), env: {}, waitUntil: () => {} },
+  { default: 'old2.png' }
+);
+check('缓存命中无长度时重新称重', r.headers.get('content-length') === '3', r.headers.get('content-length'));
 
 
 /* ---------- 评审修复：路径穿越 / 查询串绕过 / 继承属性 ---------- */
