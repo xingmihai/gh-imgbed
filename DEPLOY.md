@@ -341,7 +341,35 @@ Turnstile token 是**一次性**的，无法复用；所以由后端在首次验
 
 ---
 
-## 八、日常维护
+## 八、限流（第二道防线）
+
+Turnstile 挡住的是「没有通过验证的匿名刷量」，挡不住「过了验证之后持续刷」。
+批次凭证在 10 分钟内可反复使用（已绑定 IP，换 IP 即失效），
+但同一 IP 仍可无限次上传，所以还需要在平台侧加一条按 IP 的限速规则。
+
+**Cloudflare Pages**（项目所在 zone）：
+Security → WAF → Rate limiting rules → Create rule
+
+| 项 | 值 |
+|---|---|
+| 匹配 | Path equals `/upload` |
+| 方法 | POST |
+| 统计维度 | IP |
+| 阈值 | 10 次 / 1 分钟 |
+| 动作 | Block，持续 1 分钟 |
+
+**EdgeOne**：该域名对应的站点 → 安全防护 → 速率限制：
+路径 `/upload`、维度 IP、阈值 10 次/分钟、动作拦截
+（入口名以控制台当前版本为准；没有该功能时以 Turnstile 为准）。
+
+> 阈值可按自己的使用习惯调整 —— 前端是**串行**上传，一次会话通常也就几张到几十张。
+>
+> 没配 `TURNSTILE_SECRET` 时 `/upload` 是完全开放的（CORS 也是 `*`），
+> 这条限速就是唯一的护栏，务必配上。
+
+---
+
+## 九、日常维护
 
 ### 删除单张图片
 
@@ -376,7 +404,7 @@ GitHub 建议单仓库控制在 1GB 以内。超了就：
 
 ---
 
-## 九、已知限制
+## 十、已知限制
 
 | 限制 | 说明 |
 |---|---|
@@ -404,7 +432,7 @@ GitHub 建议单仓库控制在 1GB 以内。超了就：
 
 ---
 
-## 十、常见问题
+## 十一、常见问题
 
 **上传返回 403**
 令牌缺 `Contents: Read and write`，或 Repository access 没包含该仓库。
@@ -416,6 +444,10 @@ EdgeOne 上若报 `Branch images not found`，说明 `images` 分支不存在 �
 **上传返回 413**
 超过该平台的单文件上限（Cloudflare 20MB / EdgeOne 0.9MB）。
 EdgeOne 想传更大图需迁到 Cloud Functions，见文末附录 B。
+
+**上传返回 415**
+扩展名不在白名单里（png / jpg / jpeg / gif / webp / avif / bmp）。
+svg 与 html 被有意排除 —— 它们能在图床域名下执行脚本。
 
 **多选上传时部分失败**
 前端已改为**串行上传**（`assets/app.js` 里的 `CONCURRENCY = 1`，一次只传一张），

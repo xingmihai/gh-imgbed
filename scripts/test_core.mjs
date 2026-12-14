@@ -2,7 +2,7 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
-const { createUploadHandler } = await import(`file://${repo}/lib/upload-core.js`);
+const { createUploadHandler, issuePass, validPass } = await import(`file://${repo}/lib/upload-core.js`);
 const { handleImageRequest } = await import(`file://${repo}/lib/v2-core.js`);
 
 const results = [];
@@ -84,6 +84,46 @@ r = await handleImageRequest(
   {}
 );
 check('params 缺失时按 pathname 兜底', seen?.url.endsWith('/images/fallback.png'), seen?.url);
+
+/* ---------- 安全：上传扩展名白名单 ---------- */
+const baseEnv = { GITHUB_TOKEN: 't', GITHUB_OWNER: 'o', GITHUB_REPO: 'r' };
+for (const name of ['evil.html', 'evil.svg', 'evil.js', 'noext']) {
+  const f1 = new FormData();
+  f1.append('file', new File([new Uint8Array([1, 2, 3])], name, { type: 'text/html' }));
+  r = await eo({ request: new Request('https://img.test/upload', { method: 'POST', body: f1 }), env: baseEnv });
+  check(`${name} 被 415 拒绝`, r.status === 415, String(r.status));
+}
+
+/* ---------- 安全：批次凭证绑定 IP ---------- */
+const secret = 'test-secret';
+const pass = await issuePass(secret, '1.2.3.4');
+check('凭证同 IP 有效', await validPass(secret, pass, '1.2.3.4'));
+check('凭证换 IP 失效', !(await validPass(secret, pass, '5.6.7.8')));
+check('凭证换 secret 失效', !(await validPass('other', pass, '1.2.3.4')));
+const tampered = pass.slice(0, -1) + (pass.endsWith('A') ? 'B' : 'A');
+check('被篡改的凭证失效', !(await validPass(secret, tampered, '1.2.3.4')));
+
+/* ---------- 安全：/v2/ 只放行白名单类型 ---------- */
+for (const name of ['x.html', 'x.svg', 'x.js']) {
+  seen = null;
+  r = await handleImageRequest(
+    { request: new Request(`https://img.test/v2/${name}`), env: {}, waitUntil: () => {} },
+    { default: name }
+  );
+  check(`/v2/${name} -> 404 且不回源`, r.status === 404 && seen === null, `status=${r.status}`);
+}
+
+// 上游谎称 text/html，也必须被强制改写成 image/png
+globalThis.fetch = async () =>
+  new Response('IMG', { status: 200, headers: { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Content-Length': '3' } });
+r = await handleImageRequest(
+  { request: new Request('https://img.test/v2/a.png'), env: { GITHUB_OWNER: 'o', GITHUB_REPO: 'r' }, waitUntil: () => {} },
+  { default: 'a.png' }
+);
+check('Content-Type 被强制为 image/png', r.headers.get('content-type') === 'image/png', r.headers.get('content-type'));
+check('带 nosniff', r.headers.get('x-content-type-options') === 'nosniff');
+check('带 sandbox CSP', (r.headers.get('content-security-policy') || '').includes('sandbox'));
+check('清掉上游 Content-Encoding/Length', !r.headers.get('content-encoding') && !r.headers.get('content-length'));
 
 console.log(results.join('\n'));
 console.log(`\n${results.filter((x) => x.startsWith('PASS')).length}/${results.length} passed`);
