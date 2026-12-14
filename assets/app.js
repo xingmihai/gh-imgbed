@@ -10,8 +10,33 @@ import { snackbar, setTheme, getTheme } from 'https://cdn.jsdelivr.net/npm/mdui@
 
 // ---------- 配置 ----------
 const STORAGE_KEY = 'zychUpImageList';
-const MAX_SIZE_MB = 15; // 单文件上限（与服务端 20MB 上限对齐，此处更保守）
 const uploadAPI = `${location.origin}/upload`;
+
+/**
+ * 服务端下发的运行时配置（GET /upload）
+ *
+ * 不再硬编码「上限多少 MB」「要不要人机验证」：Cloudflare 20MB 与 EdgeOne 0.9MB
+ * 共用同一份前端，写死任何一边都会在另一边出错。
+ * 拿不到配置时按最保守的假设继续（0.9MB、需要验证），宁可多拦不可误放。
+ */
+const runtime = {
+  maxSizeMB: 0.9,
+  turnstile: true
+};
+
+const loadRuntime = async () => {
+  try {
+    const res = await fetch(uploadAPI, { method: 'GET' });
+    const data = JSON.parse(await res.text());
+    const d = data?.data;
+    if (d && typeof d === 'object') {
+      if (Number.isFinite(d.maxMB) && d.maxMB > 0) runtime.maxSizeMB = d.maxMB;
+      runtime.turnstile = !!d.turnstile;
+    }
+  } catch {
+    /* 配置拿不到就按保守默认继续 */
+  }
+};
 
 let qrcodeLib = null;
 const loadQrcode = async () => {
@@ -93,14 +118,15 @@ const addFiles = async (files) => {
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
 
-  // 体积过滤
+  // 体积过滤（上限来自服务端配置，两平台不同）
+  const limit = runtime.maxSizeMB * 1024 * 1024;
   const valid = [];
   let skipped = 0;
   for (const f of list) {
-    if (f.size <= MAX_SIZE_MB * 1024 * 1024) valid.push(f);
+    if (f.size <= limit) valid.push(f);
     else skipped++;
   }
-  if (skipped) notify(`已过滤 ${skipped} 个超过 ${MAX_SIZE_MB}MB 的文件`);
+  if (skipped) notify(`已过滤 ${skipped} 个超过 ${runtime.maxSizeMB}MB 的文件`);
 
   const converted = await Promise.all(valid.map(toPngIfWebp));
 
@@ -154,7 +180,6 @@ const CONCURRENCY = 1;
 const TURNSTILE_SITEKEY = '0x4AAAAAAF_QvuEK313KdoJ6';
 
 let turnstilePass = ''; // 本批次凭证，批结束后清空
-let turnstileEnabled = true;
 let tsWidgetId = null; // 显式渲染才能拿到，用于 reset
 let tsToken = ''; // 由 widget 回调写入
 
@@ -273,7 +298,7 @@ const upload = async (file, index) => {
       // 人机验证：优先用批次凭证，没有则带上 widget 的 token。
       // 注意：即使 Turnstile 脚本未加载也要走这里 —— 拿不到 token 就明确报错，
       // 而不是「不带字段直接发请求」，否则只会在服务端得到一个含义不明的失败。
-      if (turnstileEnabled) {
+      if (runtime.turnstile) {
         if (turnstilePass) {
           fd.append('turnstile_pass', turnstilePass);
         } else {
@@ -503,7 +528,23 @@ $('#themeBtn').addEventListener('click', async () => {
   $('#themeBtn').setAttribute('icon', next === 'dark' ? 'light_mode--outlined' : 'dark_mode--outlined');
 });
 
-// 渲染人机验证组件（脚本 async defer 加载，内部会等待其就绪）
-initTurnstile();
+/**
+ * 启动顺序：先问服务端要不要验证、上限多大，再决定是否渲染 widget。
+ *
+ * 之前是在页面末尾无条件 initTurnstile()，服务端没配 TURNSTILE_SECRET 的部署
+ * 仍会强制要求 token —— 与「删掉环境变量即完全放行」的设计相反。
+ */
+const boot = async () => {
+  await loadRuntime();
 
-render();
+  if (runtime.turnstile) {
+    initTurnstile(); // 脚本 async defer 加载，内部会等待其就绪
+  } else {
+    const box = document.getElementById('turnstileBox');
+    if (box) box.style.display = 'none'; // 服务端未启用验证：整块收起
+  }
+
+  render();
+};
+
+boot();

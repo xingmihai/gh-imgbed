@@ -109,9 +109,10 @@ if "__err" in repo:
     sys.exit(1)
 say(True, f"仓库可访问：{repo['full_name']}")
 if repo.get("private"):
-    say(False, "仓库是 Private！jsDelivr 只能加速公开仓库，请改为 Public")
+    say(True, "仓库是 Private —— /v2/ 代理携带令牌回源，可以正常使用")
+    say(None, "  （只有把 IMG_CDN 设为 jsdelivr 时才需要仓库公开，jsDelivr 不读私有仓库）")
 else:
-    say(True, "仓库是 Public，jsDelivr 可以加速")
+    say(True, "仓库是 Public —— /v2/ 代理与 jsDelivr 两种回源方式都可用")
 
 # 2. 写入测试文件
 print("\n[2/4] 写入测试图片")
@@ -134,10 +135,11 @@ sha = res["content"]["sha"]
 
 # 3. 直链
 print("\n[3/4] 生成访问链接")
-cdn = f"https://cdn.jsdelivr.net/gh/{OWNER}/{REPO}@{BRANCH}/{path}"
 raw = f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{BRANCH}/{path}"
-say(None, "jsDelivr : " + cdn)
+cdn = f"https://cdn.jsdelivr.net/gh/{OWNER}/{REPO}@{BRANCH}/{path}"
 say(None, "GitHubRaw: " + raw)
+say(None, "代理出图:  https://<你的图床域名>/v2/" + path + "   ← 部署后应返回这张图")
+say(None, "jsDelivr : " + cdn + "   （仅在 IMG_CDN=jsdelivr 时用到）")
 
 print("\n[4/4] 检查可访问性（jsDelivr 首次缓存需几分钟，404 属正常）")
 time.sleep(2)
@@ -147,7 +149,7 @@ s_cdn = head(cdn)
 if s_cdn == 200:
     say(True, f"jsDelivr 返回 {s_cdn} —— 已缓存")
 elif s_cdn == 404:
-    say(None, f"jsDelivr 返回 404 —— 尚未缓存，等几分钟再试即可（代码里已做回源兜底）")
+    say(None, f"jsDelivr 返回 404 —— 尚未缓存或仓库为私有（默认不用 jsDelivr，可忽略）")
 else:
     say(None, f"jsDelivr 返回 {s_cdn} —— 可能是当前网络无法访问，请以实际部署环境为准")
 

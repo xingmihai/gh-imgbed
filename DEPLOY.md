@@ -2,17 +2,38 @@
 
 全程不需要自己的服务器。整个图床由三部分组成：
 
-| 部分 | 说明 |
-|---|---|
-| 静态页面 | `index.html` + `assets/`，无需构建 |
-| 上传函数 | `functions/upload.js`，写入 GitHub 仓库的 `images` 分支 |
-| 访问函数 | `functions/v2/[[vkey]].js`，回源 GitHub Raw + 边缘缓存 |
+| 部分 | 说明 | 位置 |
+|---|---|---|
+| 静态页面 | `index.html` + `assets/`，无需构建 | 平台通用 |
+| 上传函数 | 写入 GitHub 仓库的 `images` 分支 | `functions/upload.js` / `edge-functions/upload.js` |
+| 访问函数 | 回源 GitHub Raw + 边缘缓存 | `functions/v2/[[vkey]].js` / `edge-functions/v2/[[default]].js` |
+| 业务逻辑 | 两平台共用的唯一实现 | `lib/upload-core.js`、`lib/v2-core.js` |
 
 预计耗时 15 分钟。
 
 ---
 
-## 一、准备 `images` 分支
+## 选哪个平台
+
+| | Cloudflare Pages | EdgeOne Pages |
+|---|---|---|
+| 函数目录 | `functions/` | `edge-functions/` |
+| 单文件上限 | **20MB** | **0.9MB**（请求体硬限制 1MB） |
+| 单次 CPU | 10ms（I/O 不计） | 200ms |
+| 额度 | 请求 10 万/天，构建 500 次/月 | 执行 300 万次/月，构建 500 次/月 |
+| 国内访问 | 大陆无边缘节点 | 国际版主要走海外节点 |
+
+**照片直传（3~5MB）选 Cloudflare；截图、压缩图两者都行。**
+两个平台可以同时部署、共用同一个 GitHub 仓库与同一个 `images` 分支 ——
+因为文件名带随机串，互不冲突。也可以只用一个。
+
+> 两个平台的函数目录互不干扰：Cloudflare 只认 `functions/`，EdgeOne 只认
+> `edge-functions/`（实测 EdgeOne 会完全忽略 `functions/`）。所以**一个分支能同时装下两套**，
+> 不需要再维护两条分支。部署时两边都指向 `main` 即可。
+
+---
+
+## 一、准备 `images` 分支（两平台通用）
 
 图片写入仓库的 **`images` 分支**。分支名在代码中是硬编码常量，**不可自定义**。
 
@@ -39,14 +60,18 @@ git push -u origin images
 
 ### 仓库可以是私有的
 
-访问函数在配置了 `GITHUB_TOKEN` 时会携带认证头回源，
-所以**存图仓库不必设为 public**，代码可以保持私有。
+访问函数在配置了 `GITHUB_TOKEN` 时会携带认证头回源，所以**存图仓库不必设为 public**。
 
-> 图片经代理后对外仍是可访问的（这本来就是图床的目的），但代码分支读不到。
+> 只有把 `IMG_CDN` 设为 `jsdelivr` 时才需要仓库公开 —— jsDelivr 只能读公开仓库。
+> 代码里已经做了限制：认证头只发给 `raw.githubusercontent.com`，不会发给 jsDelivr。
+
+> **建议给 `images` 分支加删除保护**：GitHub → Settings → Branches → Add branch ruleset
+> → 分支填 `images` → 勾 **Restrict deletions**。图片全在这一个孤儿分支上，
+> 误删一次所有已发布链接全部失效。
 
 ---
 
-## 二、创建专用令牌
+## 二、创建专用令牌（两平台通用）
 
 到 https://github.com/settings/personal-access-tokens/new 生成 **Fine-grained personal access token**：
 
@@ -57,7 +82,7 @@ git push -u origin images
 | Repository access | **Only select repositories** → 只勾存图用的那个仓库 |
 | Permissions | Repository permissions → **Contents: Read and write** |
 
-生成后复制那串 `github_pat_...`，**只填进 Cloudflare 环境变量，不要写进任何代码文件**。
+生成后复制那串 `github_pat_...`，**只填进平台的环境变量，不要写进任何代码文件**。
 
 > ⚠️ 只给这一个仓库、只给 Contents 读写这一项权限。即便泄露，损失也仅限于该仓库。
 
@@ -66,8 +91,6 @@ git push -u origin images
 ## 三、部署到 Cloudflare Pages
 
 ### 3.1 构建设置
-
-前端是纯静态页面，**不需要构建**：
 
 | 配置项 | 值 |
 |---|---|
@@ -84,7 +107,7 @@ Pages 项目 → **Settings** → **Environment variables** → Add：
 | `GITHUB_TOKEN` | 上一步的令牌 | ✅ |
 | `GITHUB_OWNER` | 存图仓库的所有者用户名 | ✅ |
 | `GITHUB_REPO` | 存图仓库名 | ✅ |
-| `GITHUB_PATH` | 仓库内子目录，留空则存根目录（链接更短） | 可选 |
+| `GITHUB_PATH` | 仓库内子目录，留空则存根目录 | 可选 |
 
 > Production 和 Preview 两个环境都要加，否则预览部署上传会报错。
 > 改完环境变量后需要 **重新部署** 才会生效。
@@ -99,13 +122,60 @@ Cloudflare Pages → **Settings** → **Builds & deployments**：
 Pages 免费额度是**每月 500 次构建**，传几十张图就可能耗尽。
 
 > 替代方案：在 **Build watch paths** 中只填代码路径
-> （`index.html`、`assets/**`、`functions/**`），忽略图片分支的变更。
+> （`index.html`、`assets/**`、`lib/**`、`functions/**`、`edge-functions/**`），
+> 忽略图片分支的变更。
 
 ---
 
-## 四、验证
+## 四、部署到 EdgeOne Pages
 
-部署完成后，先跑一次链路自检：
+### 4.1 导入仓库
+
+EdgeOne Pages 国际版（edgeone.ai）→ 创建项目 → 导入 GitHub 仓库 →
+**分支选 `main`**（不要选 `images`）。
+
+| 配置项 | 值 |
+|---|---|
+| Framework preset | **None / Other**（纯静态，无构建） |
+| Build command | 留空 |
+| Output directory | `/` |
+
+`edge-functions/` 会被自动识别并生成路由：
+
+```
+edge-functions/upload.js            →  /upload
+edge-functions/v2/[[default]].js    →  /v2/<任意多级路径>
+```
+
+> **静态资源路由优先**：`/upload` 和 `/v2/` 下没有静态文件，才会落到函数。
+> 若你在这两个路径下放了文件，函数会被遮蔽。
+
+> ⚠️ 每次往 `images` 分支推图都会触发构建（免费版 500 次/月）。
+> 建议在项目设置里限制触发构建的分支，或只监听 `index.html`、`assets/**`、
+> `lib/**`、`edge-functions/**`。
+
+### 4.2 环境变量
+
+项目设置 → 环境变量（Production / Preview 各自配置）：
+
+| 变量 | 值 |
+|---|---|
+| `GITHUB_TOKEN` | 第二节的令牌 |
+| `GITHUB_OWNER` | 存图仓库所有者（用户名或组织名） |
+| `GITHUB_REPO` | 存图仓库名 |
+| `GITHUB_PATH` | 可选，留空存根目录（链接更短） |
+| `TURNSTILE_SECRET` | 可选，Turnstile 的 **Secret Key** |
+| `TURNSTILE_HOSTNAMES` | 启用验证时必填，完整主机名 |
+
+改完需**重新部署**才生效。EdgeOne 的环境变量**不会**从 Cloudflare 同步过来。
+
+> 免费版环境变量值长度上限 500 字节，令牌远小于此，无碍。
+
+---
+
+## 五、验证
+
+先跑一次链路自检（两个平台都是一样的检查，直接在本地跑）：
 
 ```bash
 export GITHUB_TOKEN='github_pat_xxx'
@@ -119,19 +189,29 @@ python3 scripts/verify_upload.py
 
 > 脚本默认写入 `images` 分支（与线上一致）。若提示 403，通常是令牌缺 `Contents` 写权限。
 
+再跑一次共用逻辑的行为测试（不需要密钥，纯本地，17 项）：
+
+```bash
+node scripts/test_core.mjs
+```
+
 然后打开站点，上传一张图确认：
 
 - 上传中显示环形进度，完成后显示缩略图
 - 链接可点开
 - 刷新页面后历史仍在
+- 多选 3 张 → 一次验证，依次上传成功（启用验证时）
+
+> 页面加载时会先 `GET /upload` 拿运行时配置（平台名、上限、是否要验证）。
+> 打不开或配置拿不到，前端会按最保守的 0.9MB + 需要验证继续跑。
 
 ---
 
-## 五、绑定自定义域名（可选）
+## 六、绑定自定义域名（可选）
 
-1. Cloudflare Pages → **Custom domains** → Set up a domain
-2. 填入域名（如 `img.example.com`）
-3. 若 DNS 已托管在 Cloudflare，CNAME 与证书会自动配置；否则需到 DNS 商处手动加一条 CNAME 指向 `项目名.pages.dev`
+- **Cloudflare Pages** → Custom domains → Set up a domain，填入域名（如 `img.example.com`）。
+  若 DNS 已托管在 Cloudflare，CNAME 与证书自动配置；否则到 DNS 商处手动加 CNAME 指向 `项目名.pages.dev`。
+- **EdgeOne Pages** → 项目 → 域名管理 → 添加域名，按提示加 CNAME，证书自动签发。
 
 链接由服务端按请求域名自动拼接，**绑完无需改任何代码**，重新部署一次即可：
 
@@ -139,20 +219,24 @@ python3 scripts/verify_upload.py
 https://img.example.com/v2/261010-k7f2m.png
 ```
 
+> ⚠️ **域名换了，Turnstile 两处都要跟着改**：
+> 1. Turnstile 控制台 → 该 widget 的 **domains** 加上新域名
+> 2. `TURNSTILE_HOSTNAMES` 填**完整主机名**（如 `img.5al.top`，不能只写 `5al.top`）
+
 ---
 
-## 六、人机验证（可选）
+## 七、人机验证（可选）
 
-> 🔄 **轮换 widget 后必须同步三处**（本次即属于这种情况）：
+> 🔄 **轮换 widget 后必须同步三处**：
 > ① `TURNSTILE_SECRET` 换成**新 widget 的** Secret Key —— 旧 secret 与新 sitekey 不配对，
 >    所有上传会报 `invalid-input-secret`；② Turnstile 控制台该 widget 的 **domains** 加上
 >    实际访问域名；③ `TURNSTILE_HOSTNAMES` 填同样的**完整主机名**。三者必须来自同一 widget。
 >
-> ⚠️ 本项目有 `main`（Cloudflare）与 `edgeone`（EdgeOne）两套部署，**共用同一个 widget**。
-> 因此控制台 domains 需同时包含两边的域名，`TURNSTILE_SECRET` 两边填同一个值，
-> `TURNSTILE_HOSTNAMES` 则各填自己那套的完整主机名。
+> ⚠️ 若两个平台同时部署且**共用同一个 widget**，控制台 domains 需同时包含两边的域名，
+> `TURNSTILE_SECRET` 两边填同一个值，`TURNSTILE_HOSTNAMES` 则各填自己那套的完整主机名。
 
 防止脚本批量刷上传接口。基于 Cloudflare Turnstile。
+Turnstile 是纯 HTTP 调用，不依赖部署平台。
 
 > ⚠️ **Fork 后必做：把 Site Key 换成你自己的**
 >
@@ -162,15 +246,15 @@ https://img.example.com/v2/261010-k7f2m.png
 > ```js
 > const TURNSTILE_SITEKEY = '0x4AAAAAAF_QvuEK313KdoJ6'; // ← 换成你自己的
 > ```
->
-> 两串密钥的分工（都以 `0x4AAAAAAA` 开头，极易混淆）：
->
-> | | 放哪 | 是否公开 |
-> |---|---|---|
-> | **Site Key** | `assets/app.js`（前端） | 公开无妨，用于**生成**挑战 |
-> | **Secret Key** | 环境变量 `TURNSTILE_SECRET` | 必须保密，用于**校验**结果 |
->
-> 两者必须来自**同一个 widget**，否则会报 `invalid-input-secret`。
+
+两串密钥的分工（都以 `0x4AAAAAAA` 开头，极易混淆）：
+
+| | 放哪 | 是否公开 |
+|---|---|---|
+| **Site Key** | `assets/app.js`（前端） | 公开无妨，用于**生成**挑战 |
+| **Secret Key** | 环境变量 `TURNSTILE_SECRET` | 必须保密，用于**校验**结果 |
+
+两者必须来自**同一个 widget**，否则会报 `invalid-input-secret`。
 
 ### 为什么需要两处配置
 
@@ -192,11 +276,7 @@ Turnstile 控制台创建 widget 后得到 **Site Key** 和 **Secret Key** 两�
 - **Site Key** 填到 `assets/app.js` 的 `TURNSTILE_SITEKEY`（公开无妨）
 - **Secret Key** 填进环境变量，不要写进代码或贴进聊天
 
-> ⚠️ **这两串长得几乎一样**（都以 `0x4AAAAAAA` 开头），光看开头分辨不出来，
-> 是本项目最容易填错的地方。填错会报 `invalid-input-secret`。
-> 若已混淆，直接在控制台重新生成一个 Secret Key 最省事。
->
-> 两者必须来自**同一个 widget**。跨 widget 混用同样报 `invalid-input-secret`。
+> ⚠️ 若已混淆，直接在控制台重新生成一个 Secret Key 最省事。
 
 **2. 加环境变量**
 
@@ -213,7 +293,7 @@ Turnstile 控制台创建 widget 后得到 **Site Key** 和 **Secret Key** 两�
 
 **3. 控制台也要加同一个域名**
 
-Turnstile 控制台 → 该 widget 的 domains 里必须有 `img.5al.top`。
+Turnstile 控制台 → 该 widget 的 domains 里必须有你的实际访问域名。
 缺了它 token 根本签发不出来，widget 会直接报错。
 
 **4. 重新部署**
@@ -233,8 +313,9 @@ Turnstile token 是**一次性**的，无法复用；所以由后端在首次验
 
 批次结束后前端重置组件，下次批量需重新验证一次。
 
-> 未配置 `TURNSTILE_SECRET` 时行为不变（完全放行），可随时启用或停用 ——
-> 万一验证出问题，删掉这个变量就能立刻恢复。
+> 未配置 `TURNSTILE_SECRET` 时行为不变（完全放行）。前端会发现这一点并**自动收起验证卡片** ——
+> 它启动时从 `GET /upload` 读到 `turnstile: false`。所以随时可以启用或停用，
+> 万一验证出问题，删掉这个变量就能立刻恢复，不需要改前端。
 
 ### 上传报「人机验证未通过」怎么排查
 
@@ -249,16 +330,18 @@ Turnstile token 是**一次性**的，无法复用；所以由后端在首次验
 | `missing-input-response` | 前端没把 token 传上来 | 检查 widget 是否渲染成功 |
 | 「未收到验证凭据…收到的字段：file」 | 请求里完全没有验证字段 | 刷新页面；若持续出现，检查脚本是否被拦截 |
 | 「验证组件未加载，请刷新页面重试」 | `challenges.cloudflare.com` 脚本没加载成功 | 检查网络能否访问该域名 |
+| 「验证服务请求失败：`net_exception_connect_timeout`」 | **EdgeOne 边缘节点出站连不上 `challenges.cloudflare.com`** | 迁到 Cloud Functions（出口不同），或停用验证 |
+| 「验证服务请求失败：`net_exception_timeout`」 | 出站到 Cloudflare 读超时 | 代码已把连接/读超时提到 15s/20s；仍超时同上 |
 
-> 实际踩过的坑，按概率排序：
-> 1. **Secret Key 误填成 Site Key** —— 两者长得几乎一样，是最容易犯的错。
-> 2. `TURNSTILE_HOSTNAMES` 填了根域名（`5al.top`）而实际访问是子域名（`img.5al.top`）。
-> 3. 改完环境变量**没有重新部署**，函数里读到的还是旧值。
-> 4. 控制台 widget 的 domains 里没加实际访问用的域名。
+> **关于 siteverify 出站**：这句报错发生在**服务端函数拿不到 Cloudflare 的响应**时，
+> 不是 secret 错、也不是 hostname 错（那两种情况都会收到 HTTP 响应，报别的错）。
+> 代码已做两处适配：① 在 EdgeOne 上用原生 `eo.timeoutSetting`（其默认连接超时只有 3s，
+> 跨境太短），设成 15s 连接 / 20s 读；② Cloudflare 上继续用标准 `AbortController`。
+> 异常名会原样回显，方便区分「连不上」和「读超时」。
 
 ---
 
-## 七、日常维护
+## 八、日常维护
 
 ### 删除单张图片
 
@@ -274,12 +357,12 @@ curl -X DELETE \
 
 也可以在 GitHub 网页上直接删除文件。
 
-> 注意：边缘缓存最长保留 1 年。删除后如需立即生效，
-> 到 Cloudflare 后台手动清除缓存（Caching → Configuration → Purge Everything）。
+> 注意：边缘缓存最长保留 1 年。删除后如需立即生效，要去平台后台清缓存
+> （Cloudflare：Caching → Configuration → Purge Everything；EdgeOne：站点列表 → 清除缓存）。
 
 ### 更换令牌
 
-令牌到期后重新生成一个，更新 Pages 的 `GITHUB_TOKEN` 环境变量并**重新部署**。
+令牌到期后重新生成一个，更新平台的 `GITHUB_TOKEN` 环境变量并**重新部署**。
 
 ### 仓库满了
 
@@ -293,41 +376,117 @@ GitHub 建议单仓库控制在 1GB 以内。超了就：
 
 ---
 
-## 已知限制
+## 九、已知限制
 
 | 限制 | 说明 |
 |---|---|
-| 单文件 20MB | 代码中已做校验 |
+| 单文件上限 | Cloudflare 20MB / EdgeOne 0.9MB（平台请求体硬限制 1MB） |
 | 访问路径未做白名单 | 依赖 `images` 孤儿分支隔离；不要往该分支放非图片文件 |
 | GitHub API 限额 | 5000 次/小时，个人图床足够 |
-| Cloudflare 免费额度 | 请求 10 万/天，构建 500 次/月 |
+| 构建次数 | 两个平台都是 500 次/月 |
 | 仓库体积 | 建议 1GB 以内 |
-| 国内访问 | Cloudflare 在中国大陆无边缘节点，访客可能被路由到境外。可设 `IMG_CDN=jsdelivr` 改走 jsDelivr 回源 |
+| 国内访问 | Cloudflare 在中国大陆无边缘节点；EdgeOne 国际版主要走海外节点。可设 `IMG_CDN=jsdelivr` 改走 jsDelivr 回源 |
+
+### EdgeOne 免费版配额
+
+| 项目 | 额度 |
+|---|---|
+| 构建 | 500 次/月 |
+| Edge Functions 执行 | 300 万次/月 |
+| Edge Functions CPU 时间 | 300 万 ms/月（单次 200ms） |
+| Edge Functions 请求 body | **1 MB** |
+| Cloud Functions 请求 body | 6 MB |
+| 自定义域名 | 200 个，免费 SSL |
+| 单项目存储 | 5 GB / 20000 文件 |
+
+> 单次 CPU 200ms 不含 I/O 等待。0.9MB 的 base64 编码是纯 CPU 操作，
+> 若发现大图上传卡住，可适当把入口里的 `maxBytes` 再调小一点。
 
 ---
 
-## 常见问题
+## 十、常见问题
 
 **上传返回 403**
 令牌缺 `Contents: Read and write`，或 Repository access 没包含该仓库。
 
 **上传返回 422**
 通常是同名文件冲突，代码会自动换名重试 6 次；若仍失败，检查分支是否存在。
+EdgeOne 上若报 `Branch images not found`，说明 `images` 分支不存在 —— GitHub **不会**自动创建。
+
+**上传返回 413**
+超过该平台的单文件上限（Cloudflare 20MB / EdgeOne 0.9MB）。
+EdgeOne 想传更大图需迁到 Cloud Functions，见文末附录 B。
 
 **多选上传时部分失败**
 前端已改为**串行上传**（`assets/app.js` 里的 `CONCURRENCY = 1`，一次只传一张），
-因为同时发起多个上传会让 Cloudflare Functions 并发做多次 base64 编码，
-容易超出免费额度的 CPU / 内存限制而被中断，表现为「网络错误」。
-调大该值可提速，但有触发限额的风险。
+因为同时发起多个上传会让函数并发做多次 base64 编码，
+容易超出 CPU 限额而被中断，表现为「网络错误」。调大该值可提速，但有触发限额的风险。
 
 **图片上传了但打不开**
 确认 `images` 分支存在且文件确实写入。访问代理回源的是
 `raw.githubusercontent.com/<owner>/<repo>/images/<path>`。
 
 **刷新后上传历史没了**
-历史存在浏览器 localStorage，**按域名隔离**。
-换了域名后旧记录读不到，这是浏览器行为，不是故障。
+历史存在浏览器 localStorage，**按域名隔离**。换了域名后旧记录读不到，这是浏览器行为，不是故障。
 
 **图标显示为 `cloud_upload` 这样的英文**
 Material Icons 字体没加载。确认 `assets/fonts/*.woff2` 能访问，
 且字体名与 mdui 期望的一致（`Material Icons` / `Material Icons Outlined`）。
+
+**EdgeOne：`/upload` 返回 404**
+函数目录不对 —— EdgeOne 只认 `edge-functions/`。确认部署的是 `main` 分支且该目录存在。
+
+**EdgeOne：`/v2/xxx.png` 返回 404**
+访问函数没生效。确认文件名是 `[[default]].js`（不是 `[[vkey]].js`，那是 Cloudflare 的写法）。
+
+**EdgeOne：图片偶发 504**
+边缘缓存过期时 EdgeOne 的 `cache.match` 会抛 504，代码已自动删键回源；持续出现就清缓存。
+
+**EdgeOne：「请求体解析失败」**
+该运行时未实现 `Request.formData()`。迁到 Cloud Functions（Node.js）可解，见附录 B。
+
+---
+
+## 附录 A：历史 —— 已合并 `edgeone` 分支
+
+早期用两条分支分别放两套平台的实现：`main`（Cloudflare）与 `edgeone`（EdgeOne）。
+代价是 340 行的上传函数有两份副本，改一处要改两遍，后来确实漂移出了
+注释被删、错误文案不一致、git 历史被整个重命名打断等问题。
+
+现在已合并为单分支：
+
+- 业务逻辑抽到 `lib/upload-core.js` 与 `lib/v2-core.js`，**只有一份**
+- 平台差异只剩入口里的常量（`platform`、`maxBytes`）和核心里的两处 `if`
+- 前端上限/验证开关改为 `GET /upload` 下发，不再硬编码
+- 两套函数目录可以共存，因为平台各自只认自己的目录名
+
+`edgeone` 分支保留作历史，不再更新。若你的 EdgeOne 项目当前指向它，
+把分支切到 `main` 即可，函数路径与行为完全一致。
+
+## 附录 B：EdgeOne 升级到 6MB / 解决 siteverify 出站不通
+
+把上传迁到 **Cloud Functions**（Node.js 运行时）能同时解决两件事：
+请求 body 从 1MB 提到 **6MB**，且服务端出口与边缘节点不同，
+`challenges.cloudflare.com` 连不上时换这里通常就通了。
+
+1. 新建 `cloud-functions/upload.js`：
+
+   ```js
+   import { createUploadHandler } from '../lib/upload-core.js';
+
+   export const onRequest = createUploadHandler({
+     platform: 'cloudflare', // Node 运行时用标准 fetch，按 Cloudflare 分支处理超时
+     maxBytes: Math.floor(5.5 * 1024 * 1024)
+   });
+   ```
+
+2. 删掉 `edge-functions/upload.js`（避免路由冲突）
+3. 前端不用改 —— 上限由 `GET /upload` 下发，会自动变成 5.5MB
+4. 验证 Node 运行时的 `request.formData()` 与 `crypto.subtle` 可用（Node 20 有全局 `crypto`，一般没问题）
+5. 重新部署
+
+> Cloud Functions 目录是 **`cloud-functions/`**（文件即路由），不是 `node-functions/`。
+> 访问代理**继续留在 `edge-functions/`**，边缘缓存不受影响。
+
+> 若迁移后 siteverify 仍连不上，说明是该项目所在区域的出口整体受限，
+> 只能停用验证：删掉 `TURNSTILE_SECRET` 环境变量即完全放行（前端也会自动收起验证卡片）。
