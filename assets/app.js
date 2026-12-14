@@ -21,7 +21,7 @@ const uploadAPI = `${location.origin}/upload`;
  */
 const runtime = {
   // 拿不到服务端配置时的保守值：按 EdgeOne 的上限（见 edge-functions/upload.js）取
-  maxSizeMB: 0.6,
+  maxSizeMB: 0.9,
   turnstile: true,
   turnstileError: ''
 };

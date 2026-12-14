@@ -4,16 +4,16 @@
  * 业务逻辑全部在 lib/upload-core.js（与 Cloudflare 版共用）。
  * 本文件只声明平台差异：函数目录不同、单文件上限不同。
  *
- * 上限按 0.6MB 卡。
+ * EdgeOne 的请求体硬限制是 1MB，这里留出 multipart 边界与验证字段的开销按 0.9MB 卡。
+ * 注意：1MB 只作用于「浏览器 → EdgeOne」的入站请求，
+ * 函数出站 PUT 到 api.github.com（携带 base64）不受此限制。
  *
- * 为什么不是入站限制的 1MB：EdgeOne 边缘函数还有 CPU / 执行时长配额，
- * 0.9MB 原图要经历 multipart 解析 → base64（+33%）→ 1.2MB JSON 出站 PUT，
- * 实测这条链路会被平台掐断，前面的 Cloudflare 代理把它变成「502 Bad gateway」。
- * 28KB / 170KB 的图都能成功，只有接近上限的大图挂，所以把值降下来。
+ * 曾因为大图上传 502 把这里降到 0.6MB，后来定位 502 是 siteverify 的
+ * URLSearchParams 请求体让 EdgeOne 自定义 fetch 崩溃，与文件大小无关，已改回。
  */
 import { createUploadHandler } from '../lib/upload-core.js';
 
 export const onRequest = createUploadHandler({
   platform: 'edgeone',
-  maxBytes: Math.floor(0.6 * 1024 * 1024)
+  maxBytes: Math.floor(0.9 * 1024 * 1024)
 });
