@@ -132,6 +132,55 @@ const toPngIfWebp = (file) =>
   });
 
 /**
+ * 把超过上限的图片压到上限内。
+ *
+ * EdgeOne 部署的请求体上限约 1MB，服务端按 0.9MB 限流；而手机照片动辄 3–8MB，
+ * 直接过滤掉会让用户看到「选了照片但什么都没发生」。这里在浏览器里重编码：
+ * 先降 JPEG 质量，再逐级缩尺寸，直到压进上限。
+ *
+ * 压不下来（非图片、解码失败、缩到很小仍超限）返回 null，由调用方标记为跳过。
+ */
+const shrinkToLimit = async (file, limit) => {
+  if (file.size <= limit) return file;
+  if (!/^image\//i.test(file.type)) return null;
+
+  let bmp;
+  try {
+    bmp = await createImageBitmap(file);
+  } catch {
+    return null;
+  }
+
+  // 照片一律走 JPEG；PNG 截图保留 PNG（无损，画质更可控）
+  const keepPng = /^image\/png$/i.test(file.type);
+  const type = keepPng ? 'image/png' : 'image/jpeg';
+  const ext = keepPng ? '.png' : '.jpg';
+  const base = (file.name || 'image').replace(/\.[a-z0-9]+$/i, '');
+  const qualities = keepPng ? [undefined] : [0.9, 0.8, 0.7, 0.6, 0.5, 0.4];
+
+  let w = bmp.width;
+  let h = bmp.height;
+  for (let round = 0; round < 8; round++) {
+    for (const q of qualities) {
+      const blob = await new Promise((resolve) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
+        canvas.toBlob((b) => resolve(b), type, q);
+      });
+      if (blob && blob.size <= limit) {
+        return new File([blob], `${base}${ext}`, { type });
+      }
+    }
+    w = Math.round(w * 0.75);
+    h = Math.round(h * 0.75);
+    if (w < 480 || h < 480) break;
+  }
+  return null;
+};
+
+/**
  * 批次串行化：两个批次同时跑会共用 turnstilePass / batchAborted，
  * 可能把同一个一次性 token 提交两次，或互相清掉凭证。
  * 这里把批次串成一条链，前一批彻底结束后才处理下一批。
@@ -170,13 +219,26 @@ const addBatch = async (files) => {
   await runtimeReady;
 
   // 体积过滤（上限来自服务端配置，两平台不同）
+  // 超限的先尝试压缩 —— 手机照片几乎都超 EdgeOne 的 0.9MB，
+  // 一律丢掉等于「上传没反应」
   const limit = runtime.maxSizeMB * 1024 * 1024;
   const valid = [];
-  let skipped = 0;
+  const skippedNames = [];
+  let shrunk = 0;
   for (const f of list) {
-    if (f.size <= limit) valid.push(f);
-    else skipped++;
+    if (f.size <= limit) {
+      valid.push(f);
+      continue;
+    }
+    const smaller = await shrinkToLimit(f, limit);
+    if (smaller) {
+      valid.push(smaller);
+      shrunk++;
+    } else {
+      skippedNames.push(f.name || '未命名文件');
+    }
   }
+  if (shrunk) notify(`已把 ${shrunk} 张图片压缩到 ${runtime.maxSizeMB}MB 以内`);
 
   // WebP 会转成 PNG，转换后体积可能变大 —— 必须按同一上限再过滤一次，
   // 否则原文件过关、服务端却 413。
@@ -184,9 +246,8 @@ const addBatch = async (files) => {
   const ready = [];
   for (const f of converted) {
     if (f.size <= limit) ready.push(f);
-    else skipped++;
+    else skippedNames.push(f.name || '未命名文件');
   }
-  if (skipped) notify(`已过滤 ${skipped} 个超过 ${runtime.maxSizeMB}MB 的文件`);
 
   // 先把全部条目入列并渲染，index 固定下来，再交给队列逐个上传
   batchAborted = '';
@@ -202,6 +263,17 @@ const addBatch = async (files) => {
       sha: ''
     });
     tasks.push(() => upload(file, index));
+  });
+
+  // 压不下来的也要在列表里留痕，否则用户只看到一条转瞬即逝的提示
+  skippedNames.forEach((name) => {
+    fileList.push({
+      name,
+      status: 'error',
+      link: '',
+      sha: '',
+      error: `超过 ${runtime.maxSizeMB}MB 上限，压缩后仍超限，已跳过`
+    });
   });
   render();
 
