@@ -191,7 +191,11 @@ let batchChain = Promise.resolve();
 let batchStart = 0;
 let batchCount = 0;
 const addFiles = (files) => {
-  batchChain = batchChain.then(() => addBatch(files)).catch(() => {});
+  // 必须先拷贝成快照再排队：FileList 是 live 的，input.value='' 会把它清空，
+  // 而 addBatch 要到微任务里才读它 —— 直接传 FileList 会读到空列表
+  const snapshot = Array.from(files || []).filter(Boolean);
+  if (!snapshot.length) return batchChain;
+  batchChain = batchChain.then(() => addBatch(snapshot)).catch(() => {});
   return batchChain;
 };
 
@@ -619,8 +623,10 @@ const showQr = async (text) => {
 dropZone.addEventListener('click', () => fileInput.click());
 
 fileInput.addEventListener('change', (e) => {
-  addFiles(e.target.files);
+  // 先快照再清空：顺序反了的话清空会把还在排队的文件一起清掉
+  const picked = Array.from(e.target.files || []);
   e.target.value = '';
+  addFiles(picked);
 });
 
 ['dragenter', 'dragover'].forEach((t) =>
