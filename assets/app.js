@@ -511,9 +511,12 @@ const upload = async (file, index) => {
         return;
       }
 
-      // 服务端有明确错误信息就展示它，否则带上状态码
+      // 服务端有明确错误信息就展示它；拿不到 JSON 时把响应体开头也贴出来 ——
+      // 网关（EdgeOne / Cloudflare）报错返回的是 HTML，里面带着错误码
       item.status = 'error';
-      item.error = data?.error || `服务端返回 HTTP ${res.status}`;
+      item.error =
+        data?.error ||
+        `服务端返回 HTTP ${res.status}${text ? `：${text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)}` : ''}`;
       // 验证类失败（403）会让整批必然失败，中止后续请求
       if (res.status === 403) batchAborted = item.error;
       render();
