@@ -3,3 +3,7 @@
 *.log
 __pycache__
 *.pyc
+
+# EdgeOne CLI 本地状态（edgeone pages dev 会生成）
+.edgeone
+node_modules
