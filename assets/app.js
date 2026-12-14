@@ -342,6 +342,18 @@ let batchAborted = '';
  * 显式渲染可在 callback 里直接拿到 token，并在页面不跳转的场景下
  * 保留 widgetId 以便每次提交后 reset（官方要求）。
  */
+const setTurnstileTip = (msg) => {
+  const tip = document.getElementById('turnstileTip');
+  if (!tip) return;
+  if (!msg) {
+    tip.hidden = true;
+    tip.textContent = '';
+    return;
+  }
+  tip.hidden = false;
+  tip.textContent = msg;
+};
+
 const renderTurnstile = () => {
   const el = document.getElementById('turnstileWidget');
   if (!el || typeof window.turnstile?.render !== 'function') return false;
@@ -350,12 +362,23 @@ const renderTurnstile = () => {
       sitekey: TURNSTILE_SITEKEY,
       callback: (t) => {
         tsToken = t || '';
+        setTurnstileTip('');
       },
       'expired-callback': () => {
         tsToken = '';
       },
-      'error-callback': () => {
+      // 失败必须说出来：代理/网络受限、域名不在 widget 白名单都会走到这里，
+      // 以前这里静默清空 token，用户看到的就是「验证一直转圈 / 上传没反应」
+      'error-callback': (code) => {
         tsToken = '';
+        setTurnstileTip(
+          `人机验证失败${code ? `（错误码 ${code}）` : ''}：可能是网络或代理被 Cloudflare 拦截，` +
+            '也可能该域名不在 Turnstile widget 的域名列表里。换网络/关代理后刷新页面重试。'
+        );
+      },
+      'timeout-callback': () => {
+        tsToken = '';
+        setTurnstileTip('人机验证超时：请刷新页面重试，或换一个网络。');
       }
     });
     return true;
@@ -376,11 +399,7 @@ const waitTurnstile = async (timeout = 8000) => {
 
 const initTurnstile = async () => {
   if (!(await waitTurnstile())) {
-    const tip = document.getElementById('turnstileTip');
-    if (tip) {
-      tip.hidden = false;
-      tip.textContent = '验证组件加载失败，上传不可用，请检查网络后刷新页面';
-    }
+    setTurnstileTip('验证组件加载失败，上传不可用，请检查网络后刷新页面');
     return;
   }
   renderTurnstile();
