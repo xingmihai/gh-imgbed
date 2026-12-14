@@ -21,20 +21,37 @@ const uploadAPI = `${location.origin}/upload`;
  */
 const runtime = {
   maxSizeMB: 0.9,
-  turnstile: true
+  turnstile: true,
+  turnstileError: ''
 };
 
+/**
+ * 拿到配置之前不允许上传：否则会拿默认的 0.9MB / 需要验证去判断，
+ * 在 Cloudflare 上会误杀大文件、在服务端没开验证时会卡在未渲染的 widget 上。
+ * fetch 自带 4 秒超时，页面不会一直等。
+ */
+let runtimeReadyResolve;
+const runtimeReady = new Promise((r) => (runtimeReadyResolve = r));
+let uiReadyResolve;
+const uiReady = new Promise((r) => (uiReadyResolve = r));
+
 const loadRuntime = async () => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
   try {
-    const res = await fetch(uploadAPI, { method: 'GET' });
+    const res = await fetch(uploadAPI, { method: 'GET', signal: controller.signal });
     const data = JSON.parse(await res.text());
     const d = data?.data;
     if (d && typeof d === 'object') {
       if (Number.isFinite(d.maxMB) && d.maxMB > 0) runtime.maxSizeMB = d.maxMB;
       runtime.turnstile = !!d.turnstile;
+      runtime.turnstileError = d.turnstileError || '';
     }
   } catch {
     /* 配置拿不到就按保守默认继续 */
+  } finally {
+    clearTimeout(timer);
+    runtimeReadyResolve();
   }
 };
 
@@ -114,7 +131,21 @@ const toPngIfWebp = (file) =>
     img.src = url;
   });
 
-const addFiles = async (files) => {
+/**
+ * 批次串行化：两个批次同时跑会共用 turnstilePass / batchAborted，
+ * 可能把同一个一次性 token 提交两次，或互相清掉凭证。
+ * 这里把批次串成一条链，前一批彻底结束后才处理下一批。
+ */
+let batchChain = Promise.resolve();
+const addFiles = (files) => {
+  batchChain = batchChain.then(() => addBatch(files)).catch(() => {});
+  return batchChain;
+};
+
+const addBatch = async (files) => {
+  await runtimeReady;
+  await uiReady;
+
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
 
@@ -126,14 +157,21 @@ const addFiles = async (files) => {
     if (f.size <= limit) valid.push(f);
     else skipped++;
   }
-  if (skipped) notify(`已过滤 ${skipped} 个超过 ${runtime.maxSizeMB}MB 的文件`);
 
+  // WebP 会转成 PNG，转换后体积可能变大 —— 必须按同一上限再过滤一次，
+  // 否则原文件过关、服务端却 413。
   const converted = await Promise.all(valid.map(toPngIfWebp));
+  const ready = [];
+  for (const f of converted) {
+    if (f.size <= limit) ready.push(f);
+    else skipped++;
+  }
+  if (skipped) notify(`已过滤 ${skipped} 个超过 ${runtime.maxSizeMB}MB 的文件`);
 
   // 先把全部条目入列并渲染，index 固定下来，再交给队列逐个上传
   batchAborted = '';
   const tasks = [];
-  converted.forEach((file) => {
+  ready.forEach((file) => {
     const index = fileList.length;
     fileList.push({
       name: file.name || `image-${Date.now()}`,
@@ -327,11 +365,14 @@ const upload = async (file, index) => {
         data = null;
       }
 
+      // 后端签发批次凭证后，本批后续上传凭它免验证。
+      // 失败响应（413/415/502）也会带 pass —— 否则下一张还在用已消耗的 token
+      if (data?.turnstile_pass) turnstilePass = data.turnstile_pass;
+
       if (data?.success && data?.data?.link) {
         item.link = data.data.link;
         item.sha = data.data.sha || '';
         item.status = 'success';
-        // 后端签发批次凭证后，本批后续上传凭它免验证
         if (data.data.turnstile_pass) turnstilePass = data.data.turnstile_pass;
         render();
         persist();
@@ -537,13 +578,18 @@ $('#themeBtn').addEventListener('click', async () => {
 const boot = async () => {
   await loadRuntime();
 
-  if (runtime.turnstile) {
-    initTurnstile(); // 脚本 async defer 加载，内部会等待其就绪
-  } else {
-    const box = document.getElementById('turnstileBox');
-    if (box) box.style.display = 'none'; // 服务端未启用验证：整块收起
+  const box = document.getElementById('turnstileBox');
+  if (runtime.turnstileError) {
+    // 配置不自洽（只配了 secret 没配 hostnames）：明确提示，不要渲染一个过不去的挑战
+    notify(runtime.turnstileError);
+    if (box) box.style.display = 'none';
+  } else if (runtime.turnstile) {
+    await initTurnstile(); // 脚本 async defer 加载，内部会等待其就绪
+  } else if (box) {
+    box.style.display = 'none'; // 服务端未启用验证：整块收起
   }
 
+  uiReadyResolve();
   render();
 };
 

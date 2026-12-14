@@ -1,6 +1,7 @@
 // 行为测试：直接调用 lib/ 里的核心逻辑（Node 20 自带 Request/Response/FormData/File/crypto）
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { createHmac, createHash } from 'node:crypto';
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { createUploadHandler, issuePass, validPass } = await import(`file://${repo}/lib/upload-core.js`);
 const { handleImageRequest } = await import(`file://${repo}/lib/v2-core.js`);
@@ -20,7 +21,7 @@ check('GET /upload (edgeone) 返回配置', r.status === 200 && j.data?.platform
 check('edgeone maxMB = 0.9', j.data?.maxMB === 0.9, String(j.data?.maxMB));
 check('未配 secret 时 turnstile=false', j.data?.turnstile === false);
 
-r = await cf({ request: new Request('https://img.test/upload'), env: { TURNSTILE_SECRET: 'x' } });
+r = await cf({ request: new Request('https://img.test/upload'), env: { TURNSTILE_SECRET: 'x', TURNSTILE_HOSTNAMES: 'img.test' } });
 j = await r.json();
 check('cloudflare maxMB = 20', j.data?.maxMB === 20, String(j.data?.maxMB));
 check('配了 secret 时 turnstile=true', j.data?.turnstile === true);
@@ -124,6 +125,103 @@ check('Content-Type 被强制为 image/png', r.headers.get('content-type') === '
 check('带 nosniff', r.headers.get('x-content-type-options') === 'nosniff');
 check('带 sandbox CSP', (r.headers.get('content-security-policy') || '').includes('sandbox'));
 check('清掉上游 Content-Encoding/Length', !r.headers.get('content-encoding') && !r.headers.get('content-length'));
+
+
+/* ---------- 评审修复：路径穿越 / 查询串绕过 / 继承属性 ---------- */
+const denyPaths = ['../main/secret.png', 'a/../../b.png', 'foo.js?x.png', '.', 'x.svg', 'x.constructor'];
+for (const bad of denyPaths) {
+  let fetched = false;
+  globalThis.fetch = async () => { fetched = true; return new Response('x'); };
+  globalThis.caches = { default: { match: async () => undefined, put: async () => {}, delete: async () => {} } };
+  const parts = bad.split('/');
+  const pr = await handleImageRequest(
+    { request: new Request('https://img.test/v2/x'), env: { GITHUB_OWNER: 'o', GITHUB_REPO: 'r' }, waitUntil: () => {} },
+    { default: parts.length === 1 ? parts[0] : parts }
+  );
+  check(`拒绝路径 ${bad}`, pr.status === 404 && !fetched, `status=${pr.status}`);
+}
+
+/* ---------- 评审修复：缓存命中也要套安全头 ---------- */
+globalThis.caches = {
+  default: {
+    match: async () => new Response('OLD', { status: 200, headers: { 'Content-Type': 'text/html', 'X-Content-Type-Options': '' } }),
+    put: async () => {},
+    delete: async () => {}
+  }
+};
+r = await handleImageRequest(
+  { request: new Request('https://img.test/v2/old.png'), env: {}, waitUntil: () => {} },
+  { default: 'old.png' }
+);
+check('缓存命中被强制 image/png', r.headers.get('content-type') === 'image/png', r.headers.get('content-type'));
+check('缓存命中带 nosniff', r.headers.get('x-content-type-options') === 'nosniff');
+check('缓存命中带 sandbox CSP', (r.headers.get('content-security-policy') || '').includes('sandbox'));
+
+/* ---------- 评审修复：旧格式凭证在有效期内仍接受 ---------- */
+{
+  const exp = Date.now() + 60000;
+  const sig = createHmac('sha256', secret).update(String(exp)).digest('base64url');
+  check('旧格式凭证仍被接受', await validPass(secret, `${exp}.${sig}`, '9.9.9.9'));
+}
+
+/* ---------- 评审修复：扩展名继承属性不可绕过 ---------- */
+{
+  const f = new FormData();
+  f.append('file', new File([new Uint8Array([1])], 'x.constructor', { type: 'text/html' }));
+  r = await eo({ request: new Request('https://img.test/upload', { method: 'POST', body: f, headers: { 'CF-Connecting-IP': '10.0.0.1' } }), env: baseEnv });
+  check('x.constructor 被 415 拒绝', r.status === 415, String(r.status));
+}
+
+/* ---------- 评审修复：进程内限流 ---------- */
+{
+  const ip = '10.9.9.9';
+  let firstBlocked = 0;
+  for (let i = 1; i <= 121; i++) {
+    const empty = new FormData();
+    const rr = await eo({
+      request: new Request('https://img.test/upload', { method: 'POST', body: empty, headers: { 'CF-Connecting-IP': ip } }),
+      env: baseEnv
+    });
+    if (rr.status === 429) { firstBlocked = i; break; }
+  }
+  check('同一 IP 第 121 次 POST 被 429', firstBlocked === 121, String(firstBlocked));
+}
+
+/* ---------- 评审修复：重复 PUT 按内容识别，不换名 ---------- */
+{
+  const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const blobSha = createHash('sha1').update(Buffer.concat([
+    Buffer.from(`blob ${bytes.length}\0`), Buffer.from(bytes)
+  ])).digest('hex');
+  let puts = 0;
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'PUT') {
+      puts++;
+      return new Response(JSON.stringify({ message: 'sha 已存在' }), { status: 422 });
+    }
+    return new Response(JSON.stringify({ sha: blobSha }), { status: 200 });
+  };
+  const f = new FormData();
+  f.append('file', new File([bytes], 'dup.png', { type: 'image/png' }));
+  r = await eo({
+    request: new Request('https://img.test/upload', { method: 'POST', body: f, headers: { 'CF-Connecting-IP': '10.0.0.7' } }),
+    env: baseEnv
+  });
+  const jj = await r.json();
+  check('内容已存在时按成功返回原 sha', r.status === 200 && jj.data?.sha === blobSha, `${r.status} puts=${puts}`);
+  check('没有换名重写', puts === 1, String(puts));
+}
+
+/* ---------- 评审修复：只配 secret 没配 hostnames ---------- */
+{
+  r = await eo({
+    request: new Request('https://img.test/upload'),
+    env: { TURNSTILE_SECRET: 'only-secret' }
+  });
+  const jj = await r.json();
+  check('配置错误时 turnstile=false', jj.data?.turnstile === false);
+  check('配置错误被明确报告', typeof jj.data?.turnstileError === 'string' && jj.data.turnstileError.length > 0, jj.data?.turnstileError);
+}
 
 console.log(results.join('\n'));
 console.log(`\n${results.filter((x) => x.startsWith('PASS')).length}/${results.length} passed`);
