@@ -137,17 +137,37 @@ const toPngIfWebp = (file) =>
  * 这里把批次串成一条链，前一批彻底结束后才处理下一批。
  */
 let batchChain = Promise.resolve();
+
+// 本批进度（fileList 里还留着历史记录，不能用它的下标当分母）
+let batchStart = 0;
+let batchCount = 0;
 const addFiles = (files) => {
   batchChain = batchChain.then(() => addBatch(files)).catch(() => {});
   return batchChain;
 };
 
-const addBatch = async (files) => {
-  await runtimeReady;
-  await uiReady;
+/**
+ * 进度提示。
+ *
+ * 选完文件到真正发出第一个请求之间有两段等待：拉配置（≤4s）、等验证组件（≤8s）。
+ * 这段空白期如果界面毫无动静，用户看到的就是「点了没反应」，
+ * 也没法区分是浏览器没把文件交回来、还是组件没加载、还是真的在等。
+ */
+const setProgress = (msg) => {
+  const el = $('#progressTip');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.hidden = !msg;
+};
 
+const addBatch = async (files) => {
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
+
+  // 立刻给出反馈，再进入等待
+  setProgress(list.length > 1 ? `已选择 ${list.length} 个文件，正在准备…` : '已选择文件，正在准备…');
+
+  await runtimeReady;
 
   // 体积过滤（上限来自服务端配置，两平台不同）
   const limit = runtime.maxSizeMB * 1024 * 1024;
@@ -170,6 +190,8 @@ const addBatch = async (files) => {
 
   // 先把全部条目入列并渲染，index 固定下来，再交给队列逐个上传
   batchAborted = '';
+  batchStart = fileList.length;
+  batchCount = ready.length;
   const tasks = [];
   ready.forEach((file) => {
     const index = fileList.length;
@@ -183,9 +205,23 @@ const addBatch = async (files) => {
   });
   render();
 
+  if (!tasks.length) {
+    setProgress('');
+    turnstilePass = '';
+    batchAborted = '';
+    resetTurnstile();
+    return;
+  }
+
+  // 条目已经在页面上；这一步只影响请求能不能发出去
+  setProgress(runtime.turnstile ? '条目已就绪，正在等待人机验证组件…' : '正在上传…');
+  await uiReady;
+  setProgress(`正在上传 1/${tasks.length}…`);
+
   await runQueue(tasks);
 
   // 本批结束：清空凭证并重置组件，下次批量需重新验证一次
+  setProgress('');
   turnstilePass = '';
   batchAborted = '';
   resetTurnstile();
@@ -317,6 +353,7 @@ const runQueue = async (tasks) => {
 
 const upload = async (file, index) => {
   const item = fileList[index];
+  setProgress(`正在上传 ${index - batchStart + 1}/${batchCount}…`);
 
   // 本批已因验证失败中止，剩余任务直接标记失败，不再发请求
   if (batchAborted) {

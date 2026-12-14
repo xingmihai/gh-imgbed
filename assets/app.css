@@ -145,6 +145,15 @@ body {
   color: rgb(var(--c-outline));
 }
 
+/* 选完文件后的即时反馈：准备/等待验证组件期间必须让用户看到动静，
+   否则「点了没反应」会被当成卡死 */
+.drop-progress {
+  margin: 8px 0 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: rgb(var(--c-primary));
+}
+
 /* 工具栏 */
 .toolbar {
   display: flex;
